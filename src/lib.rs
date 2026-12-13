@@ -3,6 +3,12 @@
 //!
 //! The macro expects an `&[u8]`, but you can easily use `str::as_bytes`.
 //!
+//! Matching follows the usual regex search semantics: it returns `true` if
+//! the pattern matches anywhere in the input. A leading `^` anchors the
+//! match to the start of the input, and a trailing `$` requires the match to
+//! end at the end of the input, so `^[a-z]+$` only matches inputs that
+//! consist entirely of lowercase ASCII letters.
+//!
 //! ```
 //! const fn this_crate(bytes: &[u8]) -> bool {
 //!     const_regex::match_regex!("^(meta-)*regex matching", bytes)
@@ -14,18 +20,20 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use regex_automata::{dense, DFA};
-use std::collections::{BTreeSet, HashMap};
+use regex_automata::{
+    Anchored, Input,
+    dfa::{Automaton, dense},
+    util::primitives::StateID,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use syn::{parse::*, *};
-
-type RegexDfa = dense::Standard<Vec<usize>, usize>;
 
 #[derive(Clone, PartialEq)]
 enum State {
     Match,
     Dead,
-    Transitions(HashMap<usize, BTreeSet<u8>>),
+    Transitions(BTreeMap<usize, BTreeSet<u8>>),
 }
 
 fn range_to_tokens(range: RangeInclusive<u8>) -> TokenStream {
@@ -38,16 +46,16 @@ fn range_to_tokens(range: RangeInclusive<u8>) -> TokenStream {
 }
 
 impl State {
-    fn from_regex(regex: &RegexDfa, state: usize) -> Self {
+    fn from_regex(regex: &impl Automaton, state: StateID) -> Self {
         if regex.is_match_state(state) {
             Self::Match
         } else if regex.is_dead_state(state) {
             Self::Dead
         } else {
-            let mut transitions = HashMap::new();
+            let mut transitions = BTreeMap::new();
 
             for byte in 0..=255 {
-                let next = regex.next_state(state, byte);
+                let next = regex.next_state(state, byte).as_usize();
                 transitions
                     .entry(next)
                     .or_insert_with(BTreeSet::new)
@@ -58,7 +66,7 @@ impl State {
         }
     }
 
-    fn handle(&self, byte: &Ident, states: &HashMap<usize, State>) -> Expr {
+    fn handle(&self, byte: &Ident, states: &BTreeMap<usize, State>) -> Expr {
         match self {
             Self::Match => parse_quote!(return true),
             Self::Dead => parse_quote!(return false),
@@ -103,32 +111,44 @@ impl State {
 
 struct Dfa {
     start: usize,
-    states: HashMap<usize, State>,
+    states: BTreeMap<usize, State>,
+    /// States from which the end-of-input transition reaches a match state.
+    /// Checked once the whole input has been consumed, so patterns ending in
+    /// `$` only match when the match ends at the end of the input.
+    eoi_matches: BTreeSet<usize>,
 }
 
 impl Dfa {
-    fn add_states(&mut self, regex: &RegexDfa, id: usize) {
-        let state = State::from_regex(regex, id);
+    fn add_states(&mut self, regex: &impl Automaton, id: StateID) {
+        let id = id.as_usize();
+        let state = State::from_regex(regex, StateID::must(id));
 
         self.states.insert(id, state.clone());
 
         if let State::Transitions(transitions) = &state {
             for target in transitions.keys() {
                 if !self.states.contains_key(target) {
-                    self.add_states(regex, *target);
+                    self.add_states(regex, StateID::must(*target));
                 }
             }
         }
     }
 
-    fn from_regex(regex: &RegexDfa) -> Self {
-        let start = regex.start_state();
+    fn from_regex(regex: &impl Automaton, start: StateID) -> Self {
         let mut dfa = Self {
-            start,
-            states: HashMap::new(),
+            start: start.as_usize(),
+            states: BTreeMap::new(),
+            eoi_matches: BTreeSet::new(),
         };
 
         dfa.add_states(regex, start);
+
+        for id in dfa.states.keys() {
+            let eoi = regex.next_eoi_state(StateID::must(*id));
+            if regex.is_match_state(eoi) {
+                dfa.eoi_matches.insert(*id);
+            }
+        }
 
         dfa
     }
@@ -141,6 +161,15 @@ impl Dfa {
             let body = state.handle(&byte, &self.states);
             quote!(#id => #body)
         });
+
+        // Once every byte is consumed, a match may still be pending on the
+        // end-of-input transition (e.g. for a trailing `$`).
+        let eoi_check = if self.eoi_matches.is_empty() {
+            quote!(return false)
+        } else {
+            let ids = self.eoi_matches.iter();
+            quote!(return matches!(state, #(#ids)|*))
+        };
 
         parse_quote! {{
             let mut i = 0;
@@ -158,31 +187,34 @@ impl Dfa {
                 i += 1;
             }
 
-            return false;
+            #eoi_check
         }}
     }
 }
 
-fn build_dfa(regex: &str) -> RegexDfa {
-    let (regex, anchored) = if let Some(regex) = regex.strip_prefix('^') {
-        (regex, true)
-    } else {
-        (regex, false)
-    };
-
+fn build_dfa(pattern: &str) -> Dfa {
+    // A pattern starting with `^` can only match at the start of the input,
+    // so walk the DFA from its anchored start state, like the original crate
+    // did by stripping the `^` and building an anchored DFA. Anything else
+    // starts from the unanchored start state, which may skip bytes until a
+    // match begins. The `^` itself stays in the pattern: regex-automata 0.4
+    // supports anchors, unlike the 0.1 release this crate used before.
+    let anchored = pattern.starts_with('^');
     let dfa = dense::Builder::new()
-        .byte_classes(false)
-        .premultiply(false)
-        .minimize(true)
-        .anchored(anchored)
-        .build(regex)
-        .unwrap();
+        .configure(dense::DFA::config().byte_classes(false).minimize(true))
+        .build(pattern)
+        .unwrap_or_else(|err| panic!("const-regex: failed to compile regex {pattern:?}: {err}"));
 
-    if let dense::DenseDFA::Standard(dfa) = dfa {
-        dfa
+    let input = Input::new(b"").anchored(if anchored {
+        Anchored::Yes
     } else {
-        unreachable!()
-    }
+        Anchored::No
+    });
+    let start = dfa.start_state_forward(&input).unwrap_or_else(|err| {
+        panic!("const-regex: failed to find start state for {pattern:?}: {err}")
+    });
+
+    Dfa::from_regex(&dfa, start)
 }
 
 struct Args {
@@ -207,8 +239,7 @@ impl Parse for Args {
 #[proc_macro]
 pub fn match_regex(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let args = parse_macro_input!(input as Args);
-    let regex = build_dfa(&args.regex);
-    let dfa = Dfa::from_regex(&regex);
+    let dfa = build_dfa(&args.regex);
     let input_token = parse_quote!(input);
     let block = dfa.handle(&input_token);
     let input_expr = args.expr;
