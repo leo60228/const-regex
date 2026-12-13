@@ -5,7 +5,7 @@ authors = ["leo60228 <leo@60228.dev>"]
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/satoshiinu2/const-regex"
+repository = "https://github.com/satoshiinu2/const-regex-continued"
 description = "Match regexes inside a const fn"
 readme = "README.md"
 
